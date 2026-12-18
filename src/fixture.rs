@@ -85,11 +85,15 @@ fn write_substore<W: Write + Seek>(
     w.seek(SeekFrom::Start(at + FIXTURE_BLOCK_SIZE_FIELD_OFFSET as u64))?;
     w.write_all(&BLOCK_SIZE_CANDIDATE.to_le_bytes())?;
     if with_pes {
-        // Dummy PES video packet immediately after the 128-byte header region.
+        // Several dummy PES video packets immediately after the 128-byte header
+        // so `dave carve` has a start-code run to find. Not a playable stream.
         w.seek(SeekFrom::Start(at + 128))?;
-        w.write_all(MPEG_PES_VIDEO_START)?;
-        w.write_all(&[0x00, 0x10])?; // fake PES length
-        w.write_all(b"synthetic-pes-payload")?;
+        for _ in 0..8 {
+            w.write_all(MPEG_PES_VIDEO_START)?;
+            w.write_all(&[0x00, 0x18])?; // fake PES length
+            w.write_all(&[0x80, 0x00, 0x00])?;
+            w.write_all(b"synthetic-pes-payload!")?; // 22 bytes; carving keys off start codes
+        }
     }
     Ok(())
 }

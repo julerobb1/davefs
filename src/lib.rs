@@ -2,31 +2,38 @@
 //! partition images.
 //!
 //! This is a forensic / research parser for disks the owner already removed
-//! from a decommissioned DVR. It never writes to the image.
+//! from a decommissioned DVR. It never writes to the source image.
 //!
 //! It is **not** a Windows kernel driver, **not** a live set-top-box tool, and
-//! it does not implement allocation-table walking or MPEG extraction yet.
+//! it does not implement allocation-table walking. [`DaveImage::carve`] can
+//! still pull MPEG PES/PS/TS *byte runs* out of a range without understanding
+//! the object index — that is naive carving, not a filesystem extract.
 
+mod carve;
 mod constants;
 mod error;
 pub mod fixture;
 mod image;
 mod mbr;
+mod safety;
 mod substore;
 mod superblock;
 mod util;
 
+pub use carve::{CarveOptions, CarvedRegion, StreamKind, DEFAULT_MAX_GAP, DEFAULT_MIN_SIZE};
 pub use constants::{
-    SubstoreHint, BLOCK_SIZE_CANDIDATE, DISK_MAGIC_CSTR, MIB, MPEG_PES_VIDEO_START, SECTOR_SIZE,
-    SUBSTORE_HEADER_LEN, SUBSTORE_MAGIC_CSTR, SUPERBLOCK_READ_LEN, SUPERBLOCK_SECTOR_COUNT_OFFSET,
-    VENDOR_CSTR, VIP_SUBSTORE_HINTS,
+    SubstoreHint, BLOCK_SIZE_CANDIDATE, DISK_MAGIC_CSTR, LARGE_IMAGE_PREFIX_SCAN, MIB,
+    MPEG_PACK_START, MPEG_PES_VIDEO_START, MPEG_TS_PACKET_LEN, MPEG_TS_SYNC, SCAN_CHUNK,
+    SECTOR_SIZE, SMALL_IMAGE_FULL_SCAN, SUBSTORE_HEADER_LEN, SUBSTORE_MAGIC_CSTR,
+    SUPERBLOCK_READ_LEN, SUPERBLOCK_SECTOR_COUNT_OFFSET, VENDOR_CSTR, VIP_SUBSTORE_HINTS,
 };
 pub use error::{Error, Result};
-pub use image::{DaveImage, ImageKind};
+pub use image::{read_lead_sector, DaveImage, ImageKind, ScanProgress};
 pub use mbr::{Mbr, MbrPartition};
+pub use safety::{create_new_file, diagnose_probe, open_read_only, path_looks_like_raw_device};
 pub use substore::{Substore, SubstoreRole};
 pub use superblock::Superblock;
-pub use util::{hexdump, parse_bytes};
+pub use util::{hexdump, human_bytes, parse_bytes};
 
 // TODO: decode the Dave allocation / free-block tables once the on-disk
 //       structure past the `Long Live Dave!` header is known.
@@ -34,7 +41,8 @@ pub use util::{hexdump, parse_bytes};
 // TODO: cross-link objects to the ext `MISC_HD` `catalog.cat` (and related
 //       metadata on the Linux partitions of a ViP disk).
 // TODO: extract MPEG PES / TS from `AV_REQ_HD` once extents are known.
-//       Do not assume recordings are unencrypted.
+//       Do not assume recordings are unencrypted. `dave carve` is a fallback
+//       that copies start-code runs, not a decoded object extract.
 
 #[cfg(test)]
 mod tests {
