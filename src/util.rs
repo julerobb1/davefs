@@ -60,6 +60,22 @@ fn split_suffix(s: &str) -> Result<(&str, u64)> {
     Ok((s, 1))
 }
 
+/// Human-readable byte count using binary units (KiB/MiB/GiB/TiB).
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i + 1 < UNITS.len() {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.2} {}", UNITS[i])
+    }
+}
+
 /// Classic 16-byte hex + ASCII dump. `base` is the printed address of `data[0]`.
 pub fn hexdump(data: &[u8], base: u64) -> String {
     let mut out = String::new();
@@ -100,5 +116,19 @@ mod tests {
         assert_eq!(parse_bytes("0x48").unwrap(), 0x48);
         assert_eq!(parse_bytes("64KiB").unwrap(), 64 * 1024);
         assert_eq!(parse_bytes("64M").unwrap(), 64 * 1024 * 1024);
+        assert_eq!(parse_bytes("1GiB").unwrap(), 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn parse_bytes_rejects_empty() {
+        assert!(parse_bytes("").is_err());
+        assert!(parse_bytes("  ").is_err());
+    }
+
+    #[test]
+    fn human_bytes_formats_mib() {
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(1024), "1.00 KiB");
+        assert_eq!(human_bytes(64 * 1024 * 1024), "64.00 MiB");
     }
 }

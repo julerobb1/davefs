@@ -1,23 +1,15 @@
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::constants::{
-    MIB, SUBSTORE_HEADER_LEN, SUBSTORE_MAGIC_CSTR, SUPERBLOCK_READ_LEN, VIP_SUBSTORE_HINTS,
+    LARGE_IMAGE_PREFIX_SCAN, MBR_TYPE_GPT_PROTECTIVE, SCAN_CHUNK, SMALL_IMAGE_FULL_SCAN,
+    SUBSTORE_HEADER_LEN, SUBSTORE_MAGIC_CSTR, SUPERBLOCK_READ_LEN, VIP_SUBSTORE_HINTS,
 };
 use crate::error::{Error, Result};
 use crate::mbr::Mbr;
+use crate::safety::{diagnose_probe_hint, open_read_only};
 use crate::substore::Substore;
 use crate::superblock::Superblock;
-
-/// Images smaller than this are scanned in full for `Long Live Dave!` markers.
-const SMALL_IMAGE_FULL_SCAN: u64 = 16 * MIB;
-
-/// On large images, scan this many bytes from the partition start in addition
-/// to the published ViP hint offsets. Avoids reading a 460 GiB dump by default.
-const LARGE_IMAGE_PREFIX_SCAN: u64 = 128 * MIB;
-
-const SCAN_CHUNK: usize = 1024 * 1024;
 
 /// How the Dave partition was located inside the opened file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,14 +22,23 @@ pub enum ImageKind {
     ExplicitOffset,
 }
 
+/// Progress for a sequential scan (`substores --scan`, `carve`).
+#[derive(Debug, Clone, Copy)]
+pub struct ScanProgress {
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub hits: usize,
+}
+
 /// Read-only handle to a DaveSystemDisk partition inside a file.
 ///
 /// The underlying file is opened with write disabled. There is no API that
-/// writes to the image.
+/// writes to the *source* image. Carved bytes are copied to a caller-supplied
+/// writer (a different file).
 #[derive(Debug)]
 pub struct DaveImage {
     path: PathBuf,
-    file: File,
+    file: std::fs::File,
     file_len: u64,
     partition_offset: u64,
     kind: ImageKind,
@@ -47,14 +48,22 @@ pub struct DaveImage {
 impl DaveImage {
     /// Open `path` read-only. If `partition_offset` is `None`, auto-detect a
     /// Dave superblock at byte 0 or inside an MBR 0x83 partition.
+    ///
+    /// Raw block devices are refused; use [`DaveImage::open_with`] with
+    /// `allow_device = true` (CLI: `--allow-device`).
     pub fn open(path: impl AsRef<Path>, partition_offset: Option<u64>) -> Result<Self> {
+        Self::open_with(path, partition_offset, false)
+    }
+
+    /// Like [`DaveImage::open`], but `allow_device` permits `\\.\PhysicalDriveN`
+    /// / `/dev/sdX`. The open is still read-only.
+    pub fn open_with(
+        path: impl AsRef<Path>,
+        partition_offset: Option<u64>,
+        allow_device: bool,
+    ) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(false)
-            .create(false)
-            .open(&path)
-            .map_err(|e| Error::io(Some(path.clone()), e))?;
+        let mut file = open_read_only(&path, allow_device)?;
         let file_len = file
             .metadata()
             .map_err(|e| Error::io(Some(path.clone()), e))?
@@ -75,7 +84,13 @@ impl DaveImage {
         let mut header = vec![0u8; SUPERBLOCK_READ_LEN];
         let n = read_at(&mut file, partition_offset, &mut header)?;
         header.truncate(n);
-        let superblock = Superblock::parse(&header)?;
+        let superblock = Superblock::parse(&header).map_err(|e| {
+            if let Some(hint) = diagnose_probe_hint(&header) {
+                Error::not_dave(format!("{e}; {hint}"))
+            } else {
+                e
+            }
+        })?;
 
         Ok(Self {
             path,
@@ -113,12 +128,16 @@ impl DaveImage {
         self.file_len.saturating_sub(self.partition_offset)
     }
 
+    /// Absolute file offset of a partition-relative offset.
+    pub fn abs_offset(&self, partition_relative: u64) -> Result<u64> {
+        self.partition_offset
+            .checked_add(partition_relative)
+            .ok_or_else(|| Error::parse("offset overflow"))
+    }
+
     /// Read `buf.len()` bytes at `offset` relative to the Dave partition start.
     pub fn read_partition(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let abs = self
-            .partition_offset
-            .checked_add(offset)
-            .ok_or_else(|| Error::parse("offset overflow"))?;
+        let abs = self.abs_offset(offset)?;
         if abs >= self.file_len {
             return Err(Error::OffsetOutOfRange {
                 offset: abs,
@@ -139,12 +158,66 @@ impl DaveImage {
         read_at(&mut self.file, offset, buf)
     }
 
-    /// Locate inner substores.
+    /// Copy `length` bytes from a partition-relative offset into `writer`.
+    ///
+    /// The writer is the *destination* (a recovered file). The source image
+    /// is only read.
+    pub fn copy_partition_range<W, F>(
+        &mut self,
+        offset: u64,
+        length: u64,
+        writer: &mut W,
+        mut progress: F,
+    ) -> Result<u64>
+    where
+        W: Write,
+        F: FnMut(ScanProgress),
+    {
+        let readable = self.readable_partition_len();
+        if offset >= readable {
+            return Err(Error::OffsetOutOfRange {
+                offset: self.abs_offset(offset)?,
+                length: self.file_len,
+            });
+        }
+        let want = length.min(readable - offset);
+        let mut copied = 0u64;
+        let mut buf = vec![0u8; SCAN_CHUNK];
+        while copied < want {
+            let n = ((want - copied) as usize).min(buf.len());
+            let got = self.read_partition(offset + copied, &mut buf[..n])?;
+            if got == 0 {
+                break;
+            }
+            writer.write_all(&buf[..got])?;
+            copied += got as u64;
+            progress(ScanProgress {
+                bytes_done: copied,
+                bytes_total: want,
+                hits: 0,
+            });
+        }
+        Ok(copied)
+    }
+
+    /// Locate inner substores (ViP hints + prefix scan; see [`DaveImage::substores_with_progress`]).
+    pub fn substores(&mut self, full_scan: bool) -> Result<Vec<Substore>> {
+        self.substores_with_progress(full_scan, |_| {})
+    }
+
+    /// Locate inner substores, reporting sequential-scan progress.
     ///
     /// Always checks the published ViP hint offsets (when they fall inside the
     /// file). Then scans either the whole readable partition (small images, or
-    /// `full_scan`) or the first 128 MiB (large dumps).
-    pub fn substores(&mut self, full_scan: bool) -> Result<Vec<Substore>> {
+    /// `full_scan`) or the first [`LARGE_IMAGE_PREFIX_SCAN`] bytes (large dumps).
+    pub fn substores_with_progress<F>(
+        &mut self,
+        full_scan: bool,
+        mut progress: F,
+    ) -> Result<Vec<Substore>>
+    where
+        F: FnMut(ScanProgress),
+    {
         let mut found: Vec<Substore> = Vec::new();
 
         for hint in VIP_SUBSTORE_HINTS {
@@ -162,7 +235,7 @@ impl DaveImage {
         } else {
             LARGE_IMAGE_PREFIX_SCAN.min(self.readable_partition_len())
         };
-        self.scan_range(0, scan_end, &mut found)?;
+        self.scan_range(0, scan_end, &mut found, &mut progress)?;
         found.sort_by_key(|s| s.offset);
         Ok(found)
     }
@@ -189,13 +262,23 @@ impl DaveImage {
         }
     }
 
-    fn scan_range(&mut self, start: u64, end: u64, found: &mut Vec<Substore>) -> Result<()> {
+    fn scan_range<F>(
+        &mut self,
+        start: u64,
+        end: u64,
+        found: &mut Vec<Substore>,
+        progress: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(ScanProgress),
+    {
         if start >= end {
             return Ok(());
         }
         let magic = SUBSTORE_MAGIC_CSTR;
         let mut pos = start;
         let mut overlap = vec![0u8; 0];
+        let total = end.saturating_sub(start);
         while pos < end {
             let want = SCAN_CHUNK.min((end - pos) as usize);
             let mut chunk = vec![0u8; want];
@@ -224,13 +307,18 @@ impl DaveImage {
                 chunk
             };
             pos += n as u64;
+            progress(ScanProgress {
+                bytes_done: pos.saturating_sub(start),
+                bytes_total: total,
+                hits: found.len(),
+            });
         }
         Ok(())
     }
 }
 
 fn detect_partition_offset(
-    file: &mut File,
+    file: &mut std::fs::File,
     file_len: u64,
     path: &Path,
 ) -> Result<(u64, ImageKind)> {
@@ -245,7 +333,26 @@ fn detect_partition_offset(
         return Ok((0, ImageKind::PartitionImage));
     }
 
+    let extra = diagnose_probe_hint(&probe);
+
     if let Some(mbr) = Mbr::parse(&probe) {
+        if mbr
+            .partitions
+            .iter()
+            .any(|p| p.partition_type == MBR_TYPE_GPT_PROTECTIVE)
+        {
+            let mut msg = String::from(
+                "GPT protective MBR (type 0xEE) — auto-detect only walks classic MBR 0x83 \
+                 partitions. Pass --partition-offset with the Dave partition byte offset \
+                 (from `fdisk -l` / testdisk, or `dave partitions` if a 0x83 slot still exists)",
+            );
+            if let Some(h) = extra {
+                msg.push_str("; ");
+                msg.push_str(&h);
+            }
+            return Err(Error::not_dave(msg));
+        }
+
         let mut candidates: Vec<&crate::mbr::MbrPartition> =
             mbr.partitions.iter().filter(|p| p.is_linux()).collect();
         if candidates.is_empty() {
@@ -264,17 +371,28 @@ fn detect_partition_offset(
                 return Ok((off, ImageKind::WholeDisk));
             }
         }
-        return Err(Error::not_dave(
-            "MBR present but no Linux 0x83 (or other) partition starts with DaveSystemDisk",
-        ));
+        let mut msg = String::from(
+            "MBR present but no Linux 0x83 (or other) partition starts with DaveSystemDisk. \
+             Try `dave partitions` and --partition-offset",
+        );
+        if let Some(h) = extra {
+            msg.push_str("; ");
+            msg.push_str(&h);
+        }
+        return Err(Error::not_dave(msg));
     }
 
-    Err(Error::not_dave(
+    let mut msg = String::from(
         "file does not start with Echostar/DaveSystemDisk and is not an MBR disk image",
-    ))
+    );
+    if let Some(h) = extra {
+        msg.push_str("; ");
+        msg.push_str(&h);
+    }
+    Err(Error::not_dave(msg))
 }
 
-fn read_at(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<usize> {
+fn read_at(file: &mut std::fs::File, offset: u64, buf: &mut [u8]) -> Result<usize> {
     file.seek(SeekFrom::Start(offset))?;
     let n = file.read(buf)?;
     Ok(n)
@@ -288,4 +406,18 @@ fn push_unique(found: &mut Vec<Substore>, ss: Substore) {
     if !found.iter().any(|e| e.offset == ss.offset) {
         found.push(ss);
     }
+}
+
+/// Read the first 512 bytes of a file (read-only) for MBR listing without
+/// requiring a Dave superblock.
+pub fn read_lead_sector(path: &Path, allow_device: bool) -> Result<(u64, Vec<u8>)> {
+    let mut file = open_read_only(path, allow_device)?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| Error::io(Some(path.to_path_buf()), e))?
+        .len();
+    let mut probe = vec![0u8; 512];
+    let n = read_at(&mut file, 0, &mut probe)?;
+    probe.truncate(n);
+    Ok((file_len, probe))
 }

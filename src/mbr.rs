@@ -24,6 +24,20 @@ impl MbrPartition {
         self.partition_type == 0x83
     }
 
+    /// Short label for the partition type byte (not a complete OS table).
+    pub fn type_label(&self) -> &'static str {
+        match self.partition_type {
+            0x00 => "empty",
+            0x07 => "NTFS/exFAT/HPFS",
+            0x0B | 0x0C => "FAT32",
+            0x82 => "Linux swap",
+            0x83 => "Linux (0x83)",
+            0xEE => "GPT protective",
+            0xEF => "EFI system",
+            _ => "other",
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.partition_type == 0 || self.sector_count == 0
     }
